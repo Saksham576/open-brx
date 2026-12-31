@@ -176,16 +176,19 @@ def _kill_tree(proc: subprocess.Popen) -> None:
         os.killpg(proc.pid, signal.SIGKILL)
 
 
-STOPPING = threading.Event()    # set first on an interrupt, so a freed slot does not start the next file
+STOPPING = False                # set first on an interrupt, so a freed slot does not start the next file
 LAUNCH = threading.RLock()      # held from the STOPPING check until the child is in LIVE, so an interrupt misses none
 
 
 def _kill_children_and_exit(signum, _frame):
-    STOPPING.set()
-    with LAUNCH:    # a pool thread holds it for one launch only; an RLock, because a second Ctrl-C re-enters here
-        live = list(LIVE)
-    for proc in live:
-        _kill_tree(proc)
+    global STOPPING
+    STOPPING = True         # a plain bool and an RLock, because a second Ctrl-C re-enters here
+    locked = LAUNCH.acquire(timeout=5)      # a pool thread holds it for one launch: if that launch hangs, go on without it
+    for proc in list(LIVE):
+        with contextlib.suppress(OSError):  # one child that will not die must not save the others
+            _kill_tree(proc)
+    if locked:
+        LAUNCH.release()
     os._exit(128 + signum)
 
 
@@ -202,7 +205,7 @@ def spawn(stem: str, chunk: tuple[int, int] | None = None) -> tuple[dict, str, f
     t0 = time.monotonic()
     argv = [sys.executable, str(ROOT / "run_tests.py"), "--worker", stem] + (["--chunk", f"{chunk[0]}/{chunk[1]}"] if chunk else [])
     with LAUNCH:
-        if STOPPING.is_set():
+        if STOPPING:
             raise RuntimeError("interrupted")
         # start_new_session: a timeout kills the file's whole process group, including any server it spawned
         proc = subprocess.Popen(argv, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
