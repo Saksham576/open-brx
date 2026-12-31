@@ -167,9 +167,9 @@ def _kill_tree(proc: subprocess.Popen) -> None:
     if sys.platform == "win32":
         taskkill = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "taskkill.exe")
         try:
-            subprocess.run([taskkill, "/F", "/T", "/PID", str(proc.pid)], timeout=10,
+            subprocess.run([taskkill, "/F", "/T", "/PID", str(proc.pid)], timeout=10, check=True,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        except (OSError, subprocess.TimeoutExpired):
+        except (OSError, subprocess.SubprocessError):
             proc.kill()
         return
     with contextlib.suppress(ProcessLookupError, PermissionError):
@@ -177,11 +177,14 @@ def _kill_tree(proc: subprocess.Popen) -> None:
 
 
 STOPPING = threading.Event()    # set first on an interrupt, so a freed slot does not start the next file
+LAUNCH = threading.RLock()      # held from the STOPPING check until the child is in LIVE, so an interrupt misses none
 
 
 def _kill_children_and_exit(signum, _frame):
     STOPPING.set()
-    for proc in list(LIVE):
+    with LAUNCH:    # a pool thread holds it for one launch only; an RLock, because a second Ctrl-C re-enters here
+        live = list(LIVE)
+    for proc in live:
         _kill_tree(proc)
     os._exit(128 + signum)
 
@@ -198,14 +201,15 @@ def spawn(stem: str, chunk: tuple[int, int] | None = None) -> tuple[dict, str, f
     env["PYTHONUTF8"] = "1"     # Windows defaults to cp1252, which cannot read our sources or print a warning sign
     t0 = time.monotonic()
     argv = [sys.executable, str(ROOT / "run_tests.py"), "--worker", stem] + (["--chunk", f"{chunk[0]}/{chunk[1]}"] if chunk else [])
-    if STOPPING.is_set():
-        raise RuntimeError("interrupted")
-    # start_new_session: a timeout kills the file's whole process group, including any server it spawned
-    proc = subprocess.Popen(argv, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                            encoding="utf-8", errors="replace", start_new_session=True,
-                            # Windows ignores start_new_session: this keeps a Ctrl-C from ending a child before we kill its tree
-                            creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
-    LIVE.add(proc)
+    with LAUNCH:
+        if STOPPING.is_set():
+            raise RuntimeError("interrupted")
+        # start_new_session: a timeout kills the file's whole process group, including any server it spawned
+        proc = subprocess.Popen(argv, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                encoding="utf-8", errors="replace", start_new_session=True,
+                                # Windows ignores start_new_session: this keeps a Ctrl-C from ending a child before we kill its tree
+                                creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+        LIVE.add(proc)
     timed_out = False
     try:
         stdout, _ = proc.communicate(timeout=file_timeout_s(stem))
