@@ -243,3 +243,25 @@ def test_a_slow_file_gets_its_longer_cap_unless_the_env_sets_one():
     out = subprocess.run([sys.executable, "-c", probe], cwd=MCP, capture_output=True, text=True, timeout=60,
                          env={**os.environ, "RUN_TESTS_TIMEOUT_S": "42"})
     assert out.stdout.strip() == "42.0", (out.stdout, out.stderr)
+
+
+def test_a_timed_out_file_fails_even_if_it_reports_a_pass():
+    """A worker can print its passing result just as the time runs out: the run must still go red."""
+    import run_tests
+
+    class Late:
+        pid, returncode, calls = 0, 0, 0
+
+        def communicate(self, timeout=None):
+            self.calls += 1
+            if self.calls == 1:
+                raise subprocess.TimeoutExpired("worker", timeout or 0)
+            return run_tests.RESULT_MARK + '{"file": "x", "pass": 3, "fail": 0, "skip": 0, "skipped": {}, ' \
+                '"failures": [], "whole_skip": false}\n', None
+
+    killed = []
+    with mock.patch.object(run_tests.subprocess, "Popen", lambda *a, **k: Late()), \
+            mock.patch.object(run_tests, "_kill_tree", killed.append):
+        res, out, _ = run_tests.spawn("test_x")
+    assert res["fail"] == 1 and res["pass"] == 0, res
+    assert len(killed) == 1 and "killed after" in out
