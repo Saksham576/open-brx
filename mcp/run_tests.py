@@ -161,10 +161,18 @@ def worker(stem: str, chunk: tuple[int, int] | None) -> None:
 LIVE: set[subprocess.Popen] = set()
 
 
+def _kill_tree(proc: subprocess.Popen) -> None:
+    """Kill a child and everything it spawned. Windows has no process groups to signal, so taskkill walks the tree."""
+    if sys.platform == "win32":
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True)
+        return
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(proc.pid, signal.SIGKILL)
+
+
 def _kill_children_and_exit(signum, _frame):
     for proc in list(LIVE):
-        with contextlib.suppress(ProcessLookupError, PermissionError):
-            os.killpg(proc.pid, signal.SIGKILL)
+        _kill_tree(proc)
     os._exit(128 + signum)
 
 
@@ -176,17 +184,17 @@ def spawn(stem: str, chunk: tuple[int, int] | None = None) -> tuple[dict, str, f
     home.mkdir(parents=True, exist_ok=True)
     env["BRX_MCP_HOME"] = str(home)
     env["PYTHONUNBUFFERED"] = "1"
+    env["PYTHONUTF8"] = "1"     # Windows defaults to cp1252, which cannot read our sources or print a warning sign
     t0 = time.monotonic()
     argv = [sys.executable, str(ROOT / "run_tests.py"), "--worker", stem] + (["--chunk", f"{chunk[0]}/{chunk[1]}"] if chunk else [])
     # start_new_session: a timeout kills the file's whole process group, including any server it spawned
     proc = subprocess.Popen(argv, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                            start_new_session=True)
+                            encoding="utf-8", errors="replace", start_new_session=True)
     LIVE.add(proc)
     try:
         stdout, _ = proc.communicate(timeout=file_timeout_s(stem))
     except subprocess.TimeoutExpired:
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(proc.pid, signal.SIGKILL)
+        _kill_tree(proc)
         stdout, _ = proc.communicate()
         stdout += f"\nFAIL {label}: killed after {file_timeout_s(stem):.0f}s (RUN_TESTS_TIMEOUT_S)"
     finally:
@@ -265,8 +273,9 @@ def main(argv: list[str]) -> int:
     if inline:
         results = [run_file(s) for s in stems]
     else:
-        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-            signal.signal(sig, _kill_children_and_exit)
+        for name in ("SIGINT", "SIGTERM", "SIGHUP"):    # Windows has no SIGHUP
+            if hasattr(signal, name):
+                signal.signal(getattr(signal, name), _kill_children_and_exit)
         with ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
             # SPLIT files first: they are the long poles, so they must not queue behind short files.
             jobs_list = [(s, (i, SPLIT[s])) for s in stems if s in SPLIT for i in range(SPLIT[s])]
