@@ -34,6 +34,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import traceback
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
@@ -165,13 +166,21 @@ def _kill_tree(proc: subprocess.Popen) -> None:
     """Kill a child and everything it spawned. Windows has no process groups to signal, so taskkill walks the tree."""
     if sys.platform == "win32":
         taskkill = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "taskkill.exe")
-        subprocess.run([taskkill, "/F", "/T", "/PID", str(proc.pid)], capture_output=True)
+        try:
+            subprocess.run([taskkill, "/F", "/T", "/PID", str(proc.pid)], timeout=10,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except (OSError, subprocess.TimeoutExpired):
+            proc.kill()
         return
     with contextlib.suppress(ProcessLookupError, PermissionError):
         os.killpg(proc.pid, signal.SIGKILL)
 
 
+STOPPING = threading.Event()    # set first on an interrupt, so a freed slot does not start the next file
+
+
 def _kill_children_and_exit(signum, _frame):
+    STOPPING.set()
     for proc in list(LIVE):
         _kill_tree(proc)
     os._exit(128 + signum)
@@ -189,9 +198,13 @@ def spawn(stem: str, chunk: tuple[int, int] | None = None) -> tuple[dict, str, f
     env["PYTHONUTF8"] = "1"     # Windows defaults to cp1252, which cannot read our sources or print a warning sign
     t0 = time.monotonic()
     argv = [sys.executable, str(ROOT / "run_tests.py"), "--worker", stem] + (["--chunk", f"{chunk[0]}/{chunk[1]}"] if chunk else [])
+    if STOPPING.is_set():
+        raise RuntimeError("interrupted")
     # start_new_session: a timeout kills the file's whole process group, including any server it spawned
     proc = subprocess.Popen(argv, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                            encoding="utf-8", errors="replace", start_new_session=True)
+                            encoding="utf-8", errors="replace", start_new_session=True,
+                            # Windows ignores start_new_session: this keeps a Ctrl-C from ending a child before we kill its tree
+                            creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
     LIVE.add(proc)
     timed_out = False
     try:
@@ -210,11 +223,11 @@ def spawn(stem: str, chunk: tuple[int, int] | None = None) -> tuple[dict, str, f
     out, res = [], None
     for line in stdout.splitlines():
         if line.startswith(RESULT_MARK):
+            if timed_out:   # a timeout is a failure even if a pass came through late, and a killed write can be cut short
+                continue
             res = json.loads(line[len(RESULT_MARK):])
         else:
             out.append(line)
-    if timed_out:
-        res = None      # it can report a pass just as the time runs out: a timeout is a failure all the same
     if res is None:
         # The child died before it could report (a segfault, os._exit in a test, a hard kill).
         # That is a failure of the file, never a silent pass.
